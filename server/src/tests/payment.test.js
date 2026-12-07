@@ -185,4 +185,62 @@ describe('VietQR Payment Gateway API (K16)', () => {
     createdPaymentIds.push(retryBody.data.payment._id);
     createdBookingIds.push(retryBody.data.booking._id);
   });
+
+  it('cho phép chủ đơn xác nhận thanh toán Demo bằng Bearer token ở môi trường production và chặn request không xác thực', async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevSecret = process.env.PAYMENT_WEBHOOK_SECRET;
+    process.env.NODE_ENV = 'production';
+    delete process.env.PAYMENT_WEBHOOK_SECRET;
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${memberToken}`,
+        },
+        body: JSON.stringify({
+          showtimeId: testShowtime._id,
+          seats: [{ row: 'C', number: 3 }],
+        }),
+      });
+      const createBody = await createRes.json();
+      assert.strictEqual(createRes.status, 201);
+
+      const { payment, booking } = createBody.data;
+      createdPaymentIds.push(payment._id);
+      createdBookingIds.push(booking._id);
+
+      const unauthRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentId: payment._id, status: 'paid' }),
+      });
+      assert.strictEqual(unauthRes.status, 503);
+
+      const ownerRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${memberToken}`,
+        },
+        body: JSON.stringify({
+          orderCode: payment.orderCode,
+          paymentId: payment._id,
+          status: 'paid',
+        }),
+      });
+      const ownerBody = await ownerRes.json();
+      assert.strictEqual(ownerRes.status, 200);
+      assert.strictEqual(ownerBody.data.payment.status, 'paid');
+      assert.strictEqual(ownerBody.data.booking.status, 'confirmed');
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      if (prevSecret === undefined) {
+        delete process.env.PAYMENT_WEBHOOK_SECRET;
+      } else {
+        process.env.PAYMENT_WEBHOOK_SECRET = prevSecret;
+      }
+    }
+  });
 });

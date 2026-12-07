@@ -11,6 +11,7 @@ const RewardPoint = require('../models/RewardPoint');
 const { evaluateCoupon } = require('./coupon.controller');
 const { calculateTier } = require('./loyalty.controller');
 const { sendBookingConfirmationEmail } = require('../services/email.service');
+const { verifyToken: verifyJwt } = require('../utils/token');
 
 const { PAYMENT_TTL_MS } = Payment;
 
@@ -555,27 +556,52 @@ const getPaymentStatus = async (req, res, next) => {
   }
 };
 
+const resolveBearerUser = async (req) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  try {
+    const decoded = verifyJwt(authHeader.split(' ')[1]);
+    const user = await User.findById(decoded.id).select('_id role isActive tokenVersion');
+    if (
+      !user ||
+      !user.isActive ||
+      (Number(decoded.tokenVersion) || 0) !== (Number(user.tokenVersion) || 0)
+    ) {
+      return null;
+    }
+    return user;
+  } catch {
+    return null;
+  }
+};
+
 const handlePaymentWebhook = async (req, res, next) => {
   try {
     await expireStalePayments();
 
     const configuredSecret = process.env.PAYMENT_WEBHOOK_SECRET;
-    if (
-      process.env.NODE_ENV === 'production' &&
-      (!configuredSecret || configuredSecret === 'replace_with_webhook_secret_in_production')
-    ) {
-      return res.status(503).json({
-        success: false,
-        message: 'Cấu hình bảo mật webhook thanh toán chưa sẵn sàng.',
-      });
-    }
-    if (configuredSecret) {
-      const providedSecret = req.headers['x-webhook-secret'];
-      if (providedSecret !== configuredSecret) {
-        return res.status(401).json({
-          success: false,
-          message: 'Chữ ký webhook thanh toán không hợp lệ',
-        });
+    const hasValidSecret = Boolean(
+      configuredSecret && configuredSecret !== 'replace_with_webhook_secret_in_production'
+    );
+    const providedSecret = req.headers['x-webhook-secret'];
+    const isValidWebhookSecret = hasValidSecret && providedSecret === configuredSecret;
+
+    let authUser = null;
+    if (!isValidWebhookSecret) {
+      authUser = await resolveBearerUser(req);
+      if (!authUser) {
+        if (process.env.NODE_ENV === 'production' && !hasValidSecret) {
+          return res.status(503).json({
+            success: false,
+            message: 'Cấu hình bảo mật webhook thanh toán chưa sẵn sàng.',
+          });
+        }
+        if (configuredSecret) {
+          return res.status(401).json({
+            success: false,
+            message: 'Chữ ký webhook thanh toán không hợp lệ',
+          });
+        }
       }
     }
 
@@ -591,6 +617,18 @@ const handlePaymentWebhook = async (req, res, next) => {
       return res.status(404).json({
         success: false,
         message: 'Không tìm thấy giao dịch thanh toán',
+      });
+    }
+
+    if (
+      !isValidWebhookSecret &&
+      authUser &&
+      payment.userId.toString() !== authUser._id.toString() &&
+      authUser.role !== 'admin'
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'Bạn không có quyền xác nhận giao dịch thanh toán này',
       });
     }
 
